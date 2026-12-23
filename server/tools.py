@@ -26,7 +26,10 @@ IncidentStatusFilter = Literal["active", "open", "mitigated", "resolved", "all"]
 IncidentStatus = Literal["open", "mitigated", "resolved"]
 ApprovalStatus = Literal["pending", "granted", "rejected"]
 ChangeAction = Literal["rollback", "restart", "scale"]
-SeverityLevel = Literal[1, 2, 3]
+SeverityLevel = Annotated[
+    int,
+    Field(ge=1, le=3, description="Incident severity: 1 (worst), 2, or 3."),
+]
 
 READ_ONLY_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=True,
@@ -542,10 +545,7 @@ def register_tools(mcp: MCPServer) -> None:
     )
     def open_incident(
         title: Annotated[str, Field(min_length=1, description="Concise incident title.")],
-        severity: Annotated[
-            SeverityLevel,
-            Field(description="Incident severity: 1 (worst), 2, or 3."),
-        ],
+        severity: SeverityLevel,
         service: Annotated[
             ServiceName,
             Field(description="Service where the alert/symptom fired."),
@@ -599,8 +599,8 @@ def register_tools(mcp: MCPServer) -> None:
             Field(min_length=1, description="Employee ID of the message sender."),
         ],
         severity: Annotated[
-            SeverityLevel | None,
-            Field(description="Optional updated severity: 1, 2, or 3."),
+            int | None,
+            Field(ge=1, le=3, description="Optional updated severity: 1, 2, or 3."),
         ] = None,
         status: Annotated[
             IncidentStatus | None,
