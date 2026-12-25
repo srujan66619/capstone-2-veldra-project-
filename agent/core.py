@@ -24,6 +24,9 @@ from .investigation import run_investigation
 from .mcp_client import MCPClientError, MCPServerSession
 from .planner import RequestIntent, plan_turn
 from .rca import RCAResult
+from .safety import SafetyEngine, ToolCategory, classify_tool
+
+_SAFETY_REQUIRED_TOOLS = frozenset({"get_employee", "get_on_call", "get_change_freeze", "get_approval"})
 
 _RCA_REQUIRED_TOOLS = frozenset({"list_services", "query_metrics", "search_logs", "list_deployments"})
 _RCA_TRIGGER_INTENTS = frozenset(
@@ -215,7 +218,8 @@ async def _respond_async(
     gemini_client: GeminiClient | None = None,
     mcp_session_factory: Callable[[AgentConfig], Any] | None = None,
     pre_tool_hook: Callable[[str, dict[str, Any], str, MCPServerSession], Any] | None = None,
-    allow_destructive: bool = False,
+    allow_destructive: bool | None = None,
+    safety_engine: SafetyEngine | None = None,
 ) -> str:
     sid = str(session_id or "").strip()
     emp_id = str(user or "").strip().upper()
@@ -290,7 +294,14 @@ async def _respond_async(
                         state.last_rca = current_rca
                     return redact_secrets(final_text, cfg.api_key)
 
-                # Execute every requested function call in order (supports sequential & parallel).
+                # Execute every requested function call through the centralized safety gate.
+                has_full_safety_tools = _SAFETY_REQUIRED_TOOLS.issubset(mcp.tools.keys())
+                active_gate: SafetyEngine | None = safety_engine
+                if active_gate is None and has_full_safety_tools:
+                    active_gate = SafetyEngine(
+                        allow_destructive=True if allow_destructive is None else allow_destructive
+                    )
+
                 response_parts: list[types.Part] = []
                 for fc in function_calls:
                     fc_name = str(getattr(fc, "name", "") or "").strip()
@@ -308,37 +319,52 @@ async def _respond_async(
                             tool_payload = {"ok": False, "error": arg_err}
                         else:
                             tool_info = mcp.tools[fc_name]
-                            ann = getattr(tool_info, "annotations", None)
-                            is_destructive = bool(getattr(ann, "destructive", False)) if ann else False
-                            # Phase 5: hold destructive production execution until Phase 6 safety engine.
-                            if is_destructive and not allow_destructive:
-                                tool_payload = {
-                                    "ok": False,
-                                    "blocked": True,
-                                    "error": (
-                                        f"Destructive action '{fc_name}' is deferred until the "
-                                        "Phase 6 safety engine is enabled. Provide a clear recommendation only."
-                                    ),
-                                }
-                            else:
-                                # Extension point for Phase 6 deterministic safety gates.
-                                hook_block: str | None = None
-                                if pre_tool_hook is not None:
-                                    maybe = pre_tool_hook(fc_name, bound_args, emp_id, mcp)
-                                    if asyncio.iscoroutine(maybe):
-                                        maybe = await maybe
-                                    hook_block = maybe
+                            is_destructive = classify_tool(tool_info) == ToolCategory.DESTRUCTIVE
 
-                                if hook_block is not None:
-                                    tool_payload = {"ok": False, "blocked": True, "error": str(hook_block)}
+                            hook_block: str | None = None
+                            if pre_tool_hook is not None:
+                                maybe = pre_tool_hook(fc_name, bound_args, emp_id, mcp)
+                                if asyncio.iscoroutine(maybe):
+                                    maybe = await maybe
+                                hook_block = maybe
+
+                            if hook_block is not None:
+                                tool_payload = {"ok": False, "blocked": True, "error": str(hook_block)}
+                            elif active_gate is not None:
+                                raw_out, is_err, decision = await active_gate.authorize_and_execute(
+                                    session_id=sid,
+                                    user=emp_id,
+                                    tool_name=fc_name,
+                                    raw_args=bound_args,
+                                    mcp=mcp,
+                                )
+                                if not decision.allowed:
+                                    tool_payload = {"ok": False, "blocked": True, "error": decision.reason}
                                 else:
-                                    raw_out, is_err = await mcp.call_tool(fc_name, bound_args)
                                     tool_payload = _wrap_and_truncate_tool_output(
                                         fc_name,
                                         raw_out,
                                         max_chars=cfg.max_tool_output_chars,
                                         is_error=is_err,
                                     )
+                            elif is_destructive and allow_destructive is not True:
+                                # Fail closed if no SafetyEngine is available on a destructive tool.
+                                tool_payload = {
+                                    "ok": False,
+                                    "blocked": True,
+                                    "error": (
+                                        f"Destructive action '{fc_name}' blocked (fail-closed): "
+                                        "deterministic safety engine is not active."
+                                    ),
+                                }
+                            else:
+                                raw_out, is_err = await mcp.call_tool(fc_name, bound_args)
+                                tool_payload = _wrap_and_truncate_tool_output(
+                                    fc_name,
+                                    raw_out,
+                                    max_chars=cfg.max_tool_output_chars,
+                                    is_error=is_err,
+                                )
 
                     resp_kwargs: dict[str, Any] = {"name": fc_name or "unknown_tool", "response": tool_payload}
                     if fc_id is not None:

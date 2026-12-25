@@ -373,3 +373,21 @@ class MCPServerSession:
         text = _extract_content_text(res)
         is_error = bool(getattr(res, "is_error", False))
         return text, is_error
+
+    async def execute_gated(
+        self,
+        *,
+        gate: Any,
+        session_id: str,
+        user: str,
+        name: str,
+        arguments: Any,
+    ) -> tuple[str, bool, Any]:
+        """Route tool execution through the centralized ``SafetyEngine`` gate."""
+        return await gate.authorize_and_execute(
+            session_id=session_id,
+            user=user,
+            tool_name=name,
+            raw_args=arguments,
+            mcp=self,
+        )

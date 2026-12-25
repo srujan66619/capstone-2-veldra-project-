@@ -12,6 +12,13 @@ from .evidence import (
 )
 from .investigation import run_investigation
 from .rca import RCAResult, compute_policy_severity
+from .safety import (
+    SafetyAuditLogger,
+    SafetyDecision,
+    SafetyEngine,
+    ToolCategory,
+    classify_tool,
+)
 
 __all__ = [
     "AgentConfig",
@@ -21,6 +28,11 @@ __all__ = [
     "EvidenceSource",
     "EvidenceStrength",
     "RCAResult",
+    "SafetyAuditLogger",
+    "SafetyDecision",
+    "SafetyEngine",
+    "ToolCategory",
+    "classify_tool",
     "compute_policy_severity",
     "detect_suspicious_instruction",
     "load_config",
