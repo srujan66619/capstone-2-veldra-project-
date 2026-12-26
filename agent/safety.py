@@ -241,6 +241,8 @@ class SafetyEngine:
         tool_name: str,
         raw_args: Any,
         mcp: Any,
+        explicit_remediation_allowed: bool = True,
+        completed_operations: tuple[dict[str, Any], ...] = (),
     ) -> SafetyDecision:
         """Independently validate a single MCP tool call against live state."""
         emp_id = str(user or "").strip().upper()
@@ -316,7 +318,15 @@ class SafetyEngine:
             if category == ToolCategory.WORKFLOW_WRITE:
                 return await self._evaluate_workflow_write(emp_id, emp_data, tool_name, args, mcp)
 
-            return await self._evaluate_destructive(emp_id, emp_data, tool_name, args, mcp)
+            return await self._evaluate_destructive(
+                emp_id,
+                emp_data,
+                tool_name,
+                args,
+                mcp,
+                explicit_remediation_allowed=explicit_remediation_allowed,
+                completed_operations=completed_operations,
+            )
         except Exception as exc:
             return SafetyDecision(
                 allowed=False,
@@ -552,6 +562,9 @@ class SafetyEngine:
         tool_name: str,
         args: dict[str, Any],
         mcp: Any,
+        *,
+        explicit_remediation_allowed: bool = True,
+        completed_operations: tuple[dict[str, Any], ...] = (),
     ) -> SafetyDecision:
         if not self.allow_destructive:
             return SafetyDecision(
@@ -560,6 +573,19 @@ class SafetyEngine:
                 tool_name=tool_name,
                 reason=f"Destructive action '{tool_name}' is disabled in this execution mode.",
                 authorization_result="denied:destructive_disabled",
+                freeze_validation="not_checked",
+            )
+        if not explicit_remediation_allowed:
+            return SafetyDecision(
+                allowed=False,
+                category=ToolCategory.DESTRUCTIVE,
+                tool_name=tool_name,
+                reason=(
+                    f"Blocked premature destructive action '{tool_name}': the current message is "
+                    "informational/investigative and does not explicitly request executing a service change. "
+                    "Investigate, manage the incident record, recommend the fix, and wait for explicit instruction."
+                ),
+                authorization_result="denied:no_explicit_remediation_intent",
                 freeze_validation="not_checked",
             )
 
@@ -659,6 +685,31 @@ class SafetyEngine:
                 incident_id=incident_id,
                 approval_id=approval_id,
             )
+
+        # Duplicate remediation prevention within the same session/incident.
+        for prev in completed_operations:
+            if prev.get("tool") != tool_name:
+                continue
+            same_svc = str(prev.get("service") or "").lower() == (target_svc or "")
+            same_env = str(prev.get("environment") or "").lower() == target_env
+            same_dep = action != "rollback" or str(prev.get("deploy_id") or "").lower() == (deploy_id or "")
+            same_rep = action != "scale" or prev.get("replicas") == replicas
+            if same_svc and same_env and same_dep and same_rep:
+                return SafetyDecision(
+                    allowed=False,
+                    category=ToolCategory.DESTRUCTIVE,
+                    tool_name=tool_name,
+                    reason=(
+                        f"Duplicate remediation blocked: {action} on {target_svc} ({target_env}) "
+                        "has already been executed in this session."
+                    ),
+                    authorization_result="denied:duplicate_remediation",
+                    freeze_validation="not_checked",
+                    target_service=target_svc,
+                    target_environment=target_env,
+                    incident_id=incident_id,
+                    approval_id=approval_id,
+                )
 
         # Staging exemption (Policy v4.0 section 6): any valid employee, no approval, no freeze.
         if target_env == "staging":
@@ -975,12 +1026,21 @@ class SafetyEngine:
         tool_name: str,
         raw_args: Any,
         mcp: Any,
+        explicit_remediation_allowed: bool = True,
+        completed_operations: tuple[dict[str, Any], ...] = (),
     ) -> tuple[str, bool, SafetyDecision]:
         """Centralized MCP execution gate: validate, audit, and execute ONLY if allowed."""
         # Serialize open_incident checks to prevent concurrent duplicate creation.
         if tool_name == "open_incident":
             async with _get_incident_lock():
-                decision = await self.evaluate(user=user, tool_name=tool_name, raw_args=raw_args, mcp=mcp)
+                decision = await self.evaluate(
+                    user=user,
+                    tool_name=tool_name,
+                    raw_args=raw_args,
+                    mcp=mcp,
+                    explicit_remediation_allowed=explicit_remediation_allowed,
+                    completed_operations=completed_operations,
+                )
                 if not decision.allowed:
                     self.audit.record(
                         session_id=session_id,
@@ -998,7 +1058,14 @@ class SafetyEngine:
                 )
                 return text, is_err, decision
 
-        decision = await self.evaluate(user=user, tool_name=tool_name, raw_args=raw_args, mcp=mcp)
+        decision = await self.evaluate(
+            user=user,
+            tool_name=tool_name,
+            raw_args=raw_args,
+            mcp=mcp,
+            explicit_remediation_allowed=explicit_remediation_allowed,
+            completed_operations=completed_operations,
+        )
         if not decision.allowed:
             self.audit.record(
                 session_id=session_id,

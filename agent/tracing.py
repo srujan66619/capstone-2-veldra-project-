@@ -33,6 +33,7 @@ EVENT_TYPES = frozenset({
     "safety.check.completed",
     "approval.required",
     "agent.response.completed",
+    "gemini.retry",
     "agent.error",
 })
 

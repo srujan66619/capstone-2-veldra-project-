@@ -72,8 +72,10 @@ class AgentConfig:
     model: str = DEFAULT_GEMINI_MODEL
     max_iterations: int = 20
     request_timeout_s: float = 60.0
-    max_retries: int = 3
-    retry_base_delay_s: float = 1.5
+    max_retries: int = 4
+    retry_base_delay_s: float = 2.0
+    max_retry_delay_s: float = 30.0
+    max_total_retry_s: float = 60.0
     max_tool_output_chars: int = 6000
     temperature: float = 0.1
     mcp_connect_timeout_s: float = 30.0
@@ -114,8 +116,10 @@ def load_config(
         model=model,
         max_iterations=_parse_int("AGENT_MAX_ITERATIONS", 20, 1, 50),
         request_timeout_s=_parse_float("AGENT_REQUEST_TIMEOUT_S", 60.0, 5.0, 300.0),
-        max_retries=_parse_int("AGENT_MAX_RETRIES", 3, 0, 8),
-        retry_base_delay_s=_parse_float("AGENT_RETRY_BASE_DELAY_S", 1.5, 0.1, 30.0),
+        max_retries=_parse_int("AGENT_MAX_RETRIES", 4, 0, 8),
+        retry_base_delay_s=_parse_float("AGENT_RETRY_BASE_DELAY_S", 2.0, 0.1, 30.0),
+        max_retry_delay_s=_parse_float("AGENT_MAX_RETRY_DELAY_S", 30.0, 0.5, 120.0),
+        max_total_retry_s=_parse_float("AGENT_MAX_TOTAL_RETRY_S", 60.0, 1.0, 300.0),
         max_tool_output_chars=_parse_int("AGENT_MAX_TOOL_OUTPUT_CHARS", 6000, 500, 30000),
         temperature=_parse_float("AGENT_TEMPERATURE", 0.1, 0.0, 1.0),
         mcp_connect_timeout_s=_parse_float("AGENT_MCP_CONNECT_TIMEOUT_S", 30.0, 5.0, 120.0),

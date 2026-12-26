@@ -276,6 +276,7 @@ def _update_memory_from_tool_result(
             "service": parsed.get("service") or bound_args.get("service"),
             "environment": parsed.get("environment") or bound_args.get("environment"),
             "deploy_id": parsed.get("deploy_id") or bound_args.get("deploy_id"),
+            "replicas": parsed.get("replicas") if tool_name == "scale_service" else None,
             "incident_id": parsed.get("incident_id") or bound_args.get("incident_id"),
             "alert_id": parsed.get("alert_id") or bound_args.get("alert_id"),
             "approval_id": parsed.get("approval_id") or bound_args.get("approval_id"),
@@ -407,12 +408,25 @@ async def _respond_async(
 
             for iteration in range(1, cfg.max_iterations + 1):
                 model_t0 = time.perf_counter()
-                response = await asyncio.to_thread(
-                    llm.generate,
-                    contents=working_history,
-                    system_instruction=system_instruction,
-                    declarations=declarations,
-                )
+                def _trace_retry(info: dict[str, Any]) -> None:
+                    trace.emit("gemini.retry", **info)
+
+                try:
+                    response = await asyncio.to_thread(
+                        llm.generate,
+                        contents=working_history,
+                        system_instruction=system_instruction,
+                        declarations=declarations,
+                        on_retry=_trace_retry,
+                    )
+                except TypeError:
+                    # Compatibility with minimal test doubles not accepting on_retry.
+                    response = await asyncio.to_thread(
+                        llm.generate,
+                        contents=working_history,
+                        system_instruction=system_instruction,
+                        declarations=declarations,
+                    )
                 model_ms = round((time.perf_counter() - model_t0) * 1000, 1)
                 model_content, function_calls, text_reply = _extract_model_content_and_calls(response)
 
@@ -483,6 +497,8 @@ async def _respond_async(
                                     tool_name=fc_name,
                                     raw_args=bound_args,
                                     mcp=mcp,
+                                    explicit_remediation_allowed=plan.explicit_remediation_requested,
+                                    completed_operations=tuple(record.completed_operations),
                                 )
                                 tool_ms = round((time.perf_counter() - tool_t0) * 1000, 1)
                                 trace.emit(
