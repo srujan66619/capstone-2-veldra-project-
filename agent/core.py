@@ -406,6 +406,7 @@ async def _respond_async(
                     allow_destructive=True if allow_destructive is None else allow_destructive
                 )
 
+            incident_check_nudged = False
             for iteration in range(1, cfg.max_iterations + 1):
                 model_t0 = time.perf_counter()
                 def _trace_retry(info: dict[str, Any]) -> None:
@@ -437,6 +438,46 @@ async def _respond_async(
                 working_history.append(model_content)
 
                 if not function_calls:
+                    # Policy v3.2 §3 anti-hallucination guard: if a production alert had no
+                    # existing incident and the model replied without opening one, nudge once
+                    # so open_incident flows through the normal SafetyEngine & MCP gate.
+                    needs_incident = (
+                        not incident_check_nudged
+                        and iteration < cfg.max_iterations
+                        and current_rca is not None
+                        and current_rca.environment == "production"
+                        and bool(current_rca.alert_id)
+                        and current_rca.existing_incident_id is None
+                        and current_rca.incident_severity_level in (1, 2, 3)
+                        and "open_incident" in mcp.tools
+                        and active_gate is not None
+                        and not any(
+                            op.get("tool") == "open_incident"
+                            and str(op.get("alert_id") or "").upper() == str(current_rca.alert_id).upper()
+                            for op in record.completed_operations
+                        )
+                    )
+                    if needs_incident:
+                        incident_check_nudged = True
+                        working_history.append(
+                            types.Content(
+                                role="user",
+                                parts=[
+                                    types.Part(
+                                        text=(
+                                            f"[POLICY VERIFICATION] Alert {current_rca.alert_id} is a production "
+                                            f"alert with no active incident yet (computed severity: "
+                                            f"{current_rca.incident_severity}). Per Policy v3.2 §3, call "
+                                            "`open_incident` linked to this alert right now before giving "
+                                            "your final answer. Do NOT claim an incident is open until the "
+                                            "tool returns an incident_id."
+                                        )
+                                    )
+                                ],
+                            )
+                        )
+                        continue
+
                     final_text = redact_secrets(
                         text_reply or "I completed the check but had no summary text to return.",
                         cfg.api_key,

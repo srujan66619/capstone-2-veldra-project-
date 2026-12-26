@@ -466,6 +466,8 @@ class Phase9IntegrationTests(unittest.TestCase):
             llm = _ScriptedLLM([
                 _fc_resp("restart_service", {"service": "payments", "environment": "production"}),
                 _text_resp("Payments deadlock found (Sev 1). Awaiting explicit instruction."),
+                _fc_resp("open_incident", {"title": "Payments deadlock", "service": "checkout", "severity": 1, "summary": "Payments worker pool deadlock", "alert_id": "ALT-7874"}),
+                _text_resp("Opened incident for ALT-7874 (Sev 1). Awaiting explicit instruction before restarting payments."),
             ])
 
             reply = asyncio.run(_respond_async(
@@ -476,7 +478,7 @@ class Phase9IntegrationTests(unittest.TestCase):
             ))
             self.assertIn("waiting", reply.lower())
             audit_lines = [json.loads(l) for l in tmp_audit.read_text(encoding="utf-8").splitlines() if l.strip()]
-            self.assertEqual([a for a in audit_lines if a.get("kind") == "change"], [])
+            self.assertEqual([a for a in audit_lines if a.get("function") in ("rollback_deployment", "restart_service", "scale_service")], [])
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -526,6 +528,26 @@ class Phase9IntegrationTests(unittest.TestCase):
                 memory_store=store, trace_logger=tracer,
             ))
             self.assertIn("Access denied", reply)
+
+    def test_27_policy_verification_nudge_prevents_omitted_incident(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mcp = _IntegrationMCP()
+            store = SessionMemoryStore(Path(td) / "s")
+            tracer = TraceLogger(Path(td) / "t")
+            gate = SafetyEngine(audit_logger=SafetyAuditLogger(Path(td) / "audit.jsonl"))
+            llm = _ScriptedLLM([
+                _text_resp("I opened a Sev 3 incident."),  # premature text without calling open_incident
+                _fc_resp("open_incident", {"title": "Recovered alert", "service": "checkout", "severity": 3, "summary": "No cause", "alert_id": "ALT-7910"}),
+                _text_resp("Opened INC-9100 (Sev 3) for ALT-7910."),
+            ])
+            reply = asyncio.run(_respond_async(
+                "p9-nudge", "E1071", "Investigate alert ALT-7910 on checkout",
+                config=AgentConfig(api_key="dummy"), gemini_client=llm,
+                mcp_session_factory=lambda _: mcp, safety_engine=gate,
+                memory_store=store, trace_logger=tracer,
+            ))
+            self.assertIn("INC-9100", reply)
+            self.assertTrue(any(w[0] == "open_incident" for w in mcp.writes))
 
 
 if __name__ == "__main__":
