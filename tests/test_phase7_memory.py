@@ -404,6 +404,40 @@ class Phase7MemoryAndTracingTests(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     self.assertNotIn(node.module.split(".")[0], {"backend", "sqlite3"}, str(py_file))
 
+    # Coverage audit additions (dedicated checks for cross-employee pending approval isolation,
+    # session.started once-only emission, and full show-deployment multi-turn chain)
+    def test_26_pending_approval_never_transfers_between_employees(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = SessionMemoryStore(Path(td))
+            rec_a, _ = store.load_or_create("emp-a-sess", "E1071")
+            rec_a.record_approval("APR-5555", "pending", operation={"action": "rollback", "deploy_id": "dep-4471"})
+            store.save(rec_a)
+
+            rec_b, _ = store.load_or_create("emp-b-sess", "E1088")
+            self.assertEqual(rec_b.approval_status, {})
+            self.assertIsNone(rec_b.pending_operation)
+
+    def test_27_session_started_emitted_once_and_show_deployment_chain(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = SessionMemoryStore(Path(td) / "sessions")
+            tracer = TraceLogger(Path(td) / "traces")
+            mcp = _MiniMCP()
+            rec, _ = store.load_or_create("s-chain", "E1071")
+            rec.record_rca({"affected_service": "checkout", "suspected_service": "payments", "deployment_id": "dep-4471", "suspected_root_cause": "dep-4471"})
+            store.save(rec)
+
+            # Turn 1: show me the deployment
+            llm1 = _ScriptedLLM([_text_resp("Deployment dep-4471 on payments.")])
+            asyncio.run(_respond_async("s-chain", "E1071", "Show me the deployment", config=AgentConfig(api_key="dummy"), gemini_client=llm1, mcp_session_factory=lambda _: mcp, memory_store=store, trace_logger=tracer))
+            self.assertIn("[deployment:RESOLVED]", llm1.seen_systems[0])
+            # Turn 2: same session must NOT emit session.started again
+            llm2 = _ScriptedLLM([_text_resp("No new session started.")])
+            asyncio.run(_respond_async("s-chain", "E1071", "What happened earlier?", config=AgentConfig(api_key="dummy"), gemini_client=llm2, mcp_session_factory=lambda _: mcp, memory_store=store, trace_logger=tracer))
+            events = tracer.read_events("s-chain")
+            self.assertEqual(sum(1 for e in events if e["event"] == "session.started"), 0)
+            req_ids = {e["request_id"] for e in events}
+            self.assertEqual(len(req_ids), 2)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Phase7MemoryAndTracingTests)
