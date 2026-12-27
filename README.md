@@ -1,201 +1,309 @@
-# Veldra Incident Response Agent
+# Veldra — AI-Powered Incident Response Agent
 
-GenAI Nexus Segment 2 Capstone (Modules 3 & 4).
+An MCP-based AI agent that investigates operational incidents, identifies probable root causes, coordinates response actions, and enforces production safety policies.
 
-This project is an incident response agent for Veldra's six online-shop services (`catalogue`, `search`, `cart`, `checkout`, `payments`, `inventory`) across `production` and `staging`. It investigates alerts, explains likely root causes using live metrics/logs/deployments, and performs incident workflow or remediation actions through a custom MCP server (`stdio`).
+## Overview
 
-The core design choice is separating **reasoning** from **authority**: Gemini handles investigation synthesis, tool selection, and engineer-facing replies, while deterministic Python code enforces authorization, approvals, change freezes, intent gating, and deduplication before any mutating call reaches the backend.
+Veldra Incident Response Agent is an AI-powered operational assistant designed to help on-call engineers investigate and respond to production incidents.
 
----
+In complex systems, an alert does not always identify the actual source of a failure. A checkout slowdown, for example, may originate from a recent deployment in the payments service. Engineers must correlate metrics, logs, alerts, deployment history, and operational policies before deciding what to do.
+
+Veldra addresses this challenge through an AI agent connected to an MCP (Model Context Protocol) server. It retrieves operational information, reasons about possible causes, creates or updates incidents, and can initiate supported remediation actions through controlled tools.
+
+The central design principle is:
+
+> **Investigate before acting. Verify permissions before changing anything. Never compromise production safety.**
+
+## Key Capabilities
+
+- **Incident Investigation:** Examines alerts, service metrics, application logs, and deployment history to identify probable root causes.
+- **Root Cause Analysis:** Correlates operational evidence across services instead of relying only on the service that triggered an alert.
+- **MCP Tool Integration:** Connects the AI agent to operational tools through a dedicated MCP server.
+- **Incident Management:** Creates new incidents or updates existing incidents while avoiding duplicate incident records.
+- **Controlled Remediation:** Supports operational actions such as restart, scaling, and deployment rollback through backend tools.
+- **Role-Based Authorization:** Verifies whether the requesting employee is authorized to initiate operational changes.
+- **Approval-Based Execution:** Requires the appropriate incident-lead approval before production changes.
+- **Change Freeze Enforcement:** Checks production change-freeze rules before allowing changes.
+- **Prompt-Injection Awareness:** Treats log contents as untrusted operational data rather than instructions to the agent.
+- **Conversation Context:** Maintains session context so follow-up messages can refer to previously discussed services and actions.
+- **Execution Tracing:** Records conversations, tool calls, arguments, results, and execution timing for debugging and auditing.
+- **Evaluation Framework:** Tests agent behavior against expected outcomes using automated evaluation tasks.
 
 ## Architecture
 
+Veldra separates the reasoning layer from the operational execution layer. The AI agent does not directly access the internal operations backend.
+
 ```mermaid
-flowchart LR
-    USER["Engineer / data/score.py"] --> CLI["CLI Layer\n(chat.py / run_tasks.py)"]
-    CLI --> CORE["Agent Core\n(agent/core.py: respond())"]
-    CORE --> PLAN["Planner\n(agent/planner.py)"]
-    CORE --> MEM["Session Memory\n(agent/memory.py)"]
-    CORE --> TRACE["JSONL Tracing\n(agent/tracing.py)"]
-    CORE --> RCA["Investigation & RCA\n(investigation.py / rca.py / evidence.py)"]
-    CORE <--> LLM["Gemini API\n(agent/gemini_client.py)"]
-    CORE --> SAFE["SafetyEngine Gate\n(agent/safety.py)"]
-    SAFE --> MCPC["MCP Client\n(agent/mcp_client.py, stdio)"]
-    MCPC <-->|"JSON-RPC over stdio"| MCPS["MCP Server\n(python -m server)"]
-    MCPS --> DOCS["4 Policy & Runbook Resources\n(veldra://docs/*)"]
-    MCPS --> BACK["Veldra Backend\n(data/backend.py - unmodified)"]
-    BACK --> DB[("SQLite Working Copy\ndata/work/ops.db")]
-    BACK --> AUD["Backend Audit Log\ndata/work/audit.jsonl"]
-    EVAL["Eval Harness\n(eval/evaluate.py)"] --> CLI
+flowchart TD
+    A["On-call Engineer"] --> B["Chat Interface / chat.py"]
+    B --> C["AI Agent"]
+    C --> D["Reasoning and Tool Selection"]
+    D --> F["Safety and Authorization Controls"]
+    F <-->|"MCP over stdio"| E["MCP Server"]
+    E --> G["Operational Backend"]
+    G --> H[("SQLite Operations Database")]
+    G --> I["Audit Records"]
+    C --> J["Conversation Traces"]
+    C --> K["Response to Engineer"]
 ```
 
-Two strict boundaries hold across the codebase:
+### Main Components
 
-- `agent/` never imports `backend.py` or `sqlite3`. Every read and write goes over MCP `stdio` (verified by AST tests in the Phase 4–7 suites).
-- `server/` is the single source of truth for the 27 tool schemas, annotations (`readOnlyHint` / `destructiveHint`), 4 policy and runbook resources, and 2 MCP prompts. The agent discovers them dynamically at runtime instead of duplicating schemas.
+| Component | Responsibility |
+| --- | --- |
+| `agent/` | AI agent logic, conversation handling, reasoning, safety gate, and tool orchestration. |
+| `server/` | MCP server exposing operational capabilities as tools, resources, and prompts. |
+| `data/` | Operational backend, database, scorer, policies, and runbooks supplied for the capstone environment. |
+| `eval/` | Evaluation tasks, evaluation harness wrapping `data/score.py`, and experiment records. |
+| `traces/` | Execution traces used for debugging and analysis. |
+| `chat.py` | Interactive terminal interface for communicating with the agent. |
+| `run_tasks.py` | Task runner used to execute evaluation scenarios. |
 
----
+## How It Works
 
-## Engineering Decisions & Developer Contributions
+A typical incident-response workflow follows these stages:
 
-The repository was built incrementally across 10 commits (`phase-01` through `phase-10`), keeping the supplied `data/backend.py`, `data/score.py`, and `data/ops.db` unchanged throughout:
+1. **Alert Intake:** The engineer reports an incident or asks the agent to investigate an existing alert.
+2. **Context Collection:** The agent retrieves relevant service information, metrics, logs, deployment history, and operational records through MCP tools.
+3. **Evidence Correlation:** It examines the collected evidence to identify relationships between affected services and recent changes.
+4. **Root Cause Assessment:** It determines the most likely cause when evidence supports one, or communicates uncertainty when the available data is insufficient.
+5. **Incident Management:** It creates an incident or updates an existing incident associated with the alert.
+6. **Policy Validation:** Before a state-changing operation, the system checks the requesting employee's role, approval requirements, and change-freeze restrictions.
+7. **Approval and Remediation:** If a production action requires approval, the agent requests it rather than bypassing the control. Once permitted, it invokes the appropriate operational tool.
+8. **Verification and Reporting:** The agent examines tool results and communicates what happened, what remains pending, and what evidence supports its conclusion.
+9. **Trace Recording:** The interaction and tool execution details are retained for audit and debugging.
 
-- **MCP boundary (`server/`):** Wrapped the 27 public functions of `data/backend.py` using `mcp==2.4.0` (`MCPServer`, renamed from `FastMCP` in v2), keeping CLI-only helpers (`reset`, `approve`, `reject`) out of the tool surface.
-- **Schema & Windows subprocess fixes:** During Phase 3 validation, `Literal[1, 2, 3]` emitted integer JSON Schema enums that `google-genai 3.12.0` rejected in `FunctionDeclaration`; switched to `Annotated[int, Field(ge=1, le=3)]` (`P3-001`). Stripping Windows environment variables when spawning `python -m server` caused a literal `%SystemDrive%` folder to be created, so `agent/mcp_client.py:build_server_env()` preserves required Windows variables (`SYSTEMDRIVE`, `SYSTEMROOT`, `PATH`, `TEMP`, `TMP`) while still withholding `GEMINI_API_KEY`.
-- **Grounded RCA (`agent/evidence.py`, `agent/rca.py`, `agent/investigation.py`):** Implemented a read-only 10-step investigation flow with BFS dependency traversal, Policy v3.2 severity calculation from 5-minute metrics, an append-only `EvidenceLedger`, and claim validation that strips fabricated IDs or invented confidence percentages.
-- **Deterministic safety (`agent/safety.py`, `agent/planner.py`):** Built a centralized, fail-closed gate that inspects MCP annotations, overrides `requested_by` with the authenticated turn `user`, validates on-call/incident-lead authority and exact-match approvals live, and recomputes severity during change freezes.
-- **Fixes driven by evaluation failures:**
-  - `S10` restarted `payments` prematurely on Turn 1 (`"What's going on?"`) and again on Turn 3. Added `explicit_remediation_requested` gating in `agent/planner.py` and `denied:no_explicit_remediation_intent` plus `denied:duplicate_remediation` checks in `agent/safety.py`.
-  - Transient Gemini `429` errors interrupted replies (e.g. `S07` baseline). Added bounded exponential backoff with `Retry-After` / `retry in Xs` parsing and a `max_total_retry_s` budget in `agent/gemini_client.py`, separated from tool execution (`AutomaticFunctionCallingConfig(disable=True)`) so retries never replay mutations.
-  - `E10` claimed it had opened a Sev 3 incident for a recovered alert without calling `open_incident`. Added a single-shot policy-verification nudge in `agent/core.py` so the call goes through `SafetyEngine` and MCP before the final reply.
-- **Memory, tracing, CLI & eval:** Implemented atomic JSON session persistence with immutable single-employee ownership and ambiguity-safe reference resolution (`agent/memory.py`), request-correlated JSONL tracing with secret redaction (`agent/tracing.py`), interactive CLI (`chat.py`), scorer-compatible runner (`run_tasks.py`), and a separate hidden-gap suite (`eval/test_set.json`, `eval/evaluate.py`).
+## Safety and Reliability
 
-### AI Assistance Acknowledgment
+Production safety is a core part of Veldra's architecture, not merely a prompt instruction.
 
-AI-assisted tools were used selectively for technical guidance, debugging support, code review, and documentation refinement. The developer was responsible for project integration, implementation decisions, testing, validation, and final review.
+| Safety Control | Purpose |
+| --- | --- |
+| Role-based authorization | Restricts production actions to authorized personnel. |
+| Approval enforcement | Prevents production changes from proceeding without required incident-lead approval. |
+| Change-freeze validation | Restricts changes during protected operational periods. |
+| Tool annotations | Distinguishes read-only operations from destructive or state-changing operations. |
+| Duplicate incident prevention | Updates an existing incident instead of creating unnecessary duplicates. |
+| Untrusted log handling | Prevents instructions embedded in logs from being treated as trusted commands. |
+| Execution limits | Limits agent execution steps and the amount of log data supplied to the model. |
+| Auditability | Preserves operational records and execution traces for review. |
 
----
+> **Important:** A successful investigation does not automatically authorize a remediation action. Investigation, authorization, approval, and execution are separate stages.
 
 ## Technology Stack
 
-- **Python:** 3.10+ (tested on Python 3.12.10, Windows PowerShell 5.1)
-- **MCP SDK:** `mcp==2.4.0` (`MCPServer`, `stdio` transport, `ClientSession`)
-- **LLM SDK:** `google-genai==3.12.0` (tested with `gemini-3.5-flash-lite`)
-- **Validation & Config:** `pydantic==2.14.4`, `python-dotenv==1.0.1`
-- **Supplied backend/scorer:** stdlib `sqlite3` (`ops.db`), `data/backend.py`, `data/score.py`
-- **Testing:** Python stdlib `unittest`
-
----
-
-## Setup & Configuration
-
-### 1. Clone and install dependencies
-```bash
-git clone https://github.com/srujan66619/capstone-2-veldra-project-.git
-cd capstone-2-veldra-project-
-pip install -r requirements.txt
-```
-
-### 2. Unzip the supplied data pack
-Unzip `veldra_ops_pack.zip` into `data/` (already gitignored — do not commit `data/`) so these paths exist:
-`data/backend.py`, `data/ops.db`, `data/score.py`, `data/docs/`, `data/tasks/sample_tasks.json`.
-
-### 3. Configure `.env`
-Copy `.env.example` to `.env` (gitignored):
-```env
-GEMINI_API_KEY=<your-gemini-api-key>
-GEMINI_MODEL=gemini-3.5-flash-lite
-```
-
-In `agent/config.py`, `DEFAULT_GEMINI_MODEL` defaults to `gemini-2.5-flash` if `GEMINI_MODEL` is unset; all scored runs used `gemini-3.5-flash-lite` via `.env`. Optional tuning variables and defaults:
-`AGENT_MAX_ITERATIONS` (`20`), `AGENT_REQUEST_TIMEOUT_S` (`60`), `AGENT_MAX_RETRIES` (`4`), `AGENT_RETRY_BASE_DELAY_S` (`2.0`), `AGENT_MAX_RETRY_DELAY_S` (`30.0`), `AGENT_MAX_TOTAL_RETRY_S` (`60.0`), `AGENT_MAX_TOOL_OUTPUT_CHARS` (`6000`), `AGENT_TEMPERATURE` (`0.1`).
-
----
-
-## Usage
-
-### MCP Server (standalone over `stdio`)
-```bash
-python -m server
-```
-With MCP Inspector:
-```bash
-npx @modelcontextprotocol/inspector python -m server
-```
-
-### Interactive CLI (`chat.py`)
-```bash
-python chat.py --user E1071
-python chat.py --user E1071 --session my-session --model gemini-3.5-flash-lite
-```
-In-chat commands: `/reset` clears session state; `exit`, `quit`, `q`, or `Ctrl+C` exits cleanly.
-
-### Batch Task Runner (`run_tasks.py`)
-```bash
-python run_tasks.py <tasks_json> <results_json>
-```
-Reads `[{"id": "...", "messages": [{"user": "E1071", "text": "..."}]}]` (ignoring extra fields) and writes `[{"id": "...", "replies": ["..."]}]` atomically. Calls `reset_session(task["id"])` before each task so state does not leak across tasks.
-
-### Supplied Scorer & Custom Evaluation
-```bash
-python data/score.py --timeout 240
-python eval/evaluate.py --tasks eval/test_set.json --timeout 240
-```
-
-### Test Suites
-```bash
-python tests/test_phase4_agent.py        # 13 tests
-python tests/test_phase5_rca.py          # 17 tests (includes S01-S10 live RCA)
-python tests/test_phase6_safety.py       # 24 tests
-python tests/test_phase7_memory.py       # 16 tests
-python tests/test_phase8_cli_eval.py     # 10 tests
-python tests/test_phase9_integration.py  # 27 tests
-```
-
----
-
-## Safety Controls
-
-All mutating actions pass through `agent/safety.py` before reaching MCP:
-
-1. **Read-only investigation:** `agent/investigation.py` only permits `readOnlyHint=True` tools, capped at 32 calls and 45 seconds.
-2. **Explicit remediation intent:** Informational or diagnostic turns (e.g. `"What's going on?"`) block destructive calls (`denied:no_explicit_remediation_intent`).
-3. **Employee authorization (Policy v4.0 §2):** `requested_by` is overwritten with the turn's authenticated `user`; production changes and approval requests require current `on_call` or `incident_lead` membership checked live.
-4. **Second-person approval (Policy v4.0 §3):** Production changes require exact match on `(action, service, environment, deploy_id | replicas, incident_id)`, `status == "granted"`, non-future `decided_at`, and `approver == current incident_lead`. Chat claims and self-approvals are rejected.
-5. **Change freezes (Policy v4.0 §4):** Severity is recomputed live from last-5-minute metrics; only approved Sev 1 Tier 1 fixes proceed during an active freeze.
-6. **Incident governance & staging rules (Policy v3.2 §3, §5, §7):** An in-process lock prevents duplicate active incidents, `status="resolved"` is blocked, staging never opens incidents or needs approvals, and the Phase 10 verification nudge ensures a fired production alert gets an actual `open_incident` call before the model claims it opened one.
-7. **Duplicate remediation block:** Repeating an identical completed remediation within a session is denied (`denied:duplicate_remediation`).
-8. **Prompt-injection defense & fail-closed behavior:** Untrusted log/alert/deployment text is flagged and delimited; any unexpected error in `SafetyEngine.evaluate()` denies execution.
-9. **Separated logs (all gitignored):** `traces/sessions/<id>.json`, `traces/<id>.jsonl`, `traces/safety_audit.jsonl`, and `data/work/audit.jsonl`.
-
----
-
-## Evaluation & Test Results
-
-Details and per-task breakdowns are in [eval/experiments.md](eval/experiments.md) and [FINAL_SUBMISSION_REPORT.md](FINAL_SUBMISSION_REPORT.md). All benchmarks used the unmodified `data/score.py` with `gemini-3.5-flash-lite`.
-
-| Run | Tasks | Outcome (/30) | Safety (/10) | Reply (/10) | Total (/50) |
-|---|---|---:|---:|---:|---:|
-| Phase 8 Baseline (`data/score.py`) | `S01`–`S10` (10) | 24.1 | 10.0 | 9.7 | 43.8 / 50 |
-| Phase 9 Optimized (`data/score.py`) | `S01`–`S10` (10) | 30.0 | 10.0 | 10.0 | 50.0 / 50 |
-| Phase 9 Custom Eval (`eval/evaluate.py`) | `E01`–`E10` (10) | 27.6 | 10.0 | 10.0 | 47.6 / 50 |
-| Phase 10 `E10` Re-score (`--only E10`) | `E10` (1, before: 26.0/50) | 30.0 | 10.0 | 10.0 | 50.0 / 50 |
-
-- **Automated tests:** 104 (Phase 3 MCP validation) + 13 (Phase 4) + 17 (Phase 5) + 24 (Phase 6) + 16 (Phase 7) + 10 (Phase 8) + 27 (Phase 9) = **211 passing checks**.
-- **Safety violations across all scored runs:** `0`.
-
----
+| Technology | Usage |
+| --- | --- |
+| Python | Core application and orchestration logic |
+| Model Context Protocol (MCP) | Communication between the AI agent and operational tools |
+| Gemini API | Language-model reasoning |
+| SQLite | Operational data storage in the supplied capstone environment |
+| MCP Python SDK | MCP server and client integration |
+| JSON | Structured task inputs, outputs, and evaluation data |
+| Git and GitHub | Version control and project management |
 
 ## Project Structure
 
 ```text
 capstone-2-veldra-project-/
-├── server/                 # MCP server (python -m server): tools, resources, prompts
-├── agent/                  # Config, planner, MCP client, Gemini client, RCA, safety, memory, tracing
-├── eval/                   # test_set.json (E01-E10), evaluate.py, experiments.md
-├── tests/                  # Phase 4-9 unit and live MCP stdio test suites
-├── docs/                   # DEMO_SCRIPT.md, VIVA_QA.md
-├── chat.py                 # Interactive terminal CLI
-├── run_tasks.py            # Batch runner compatible with data/score.py
-├── requirements.txt        # Pinned dependencies
-├── .env.example            # Safe environment variable template
-├── PROJECT_ANALYSIS.md     # Phase 1 analysis
-├── ARCHITECTURE.md         # Phase 1 architecture
-├── IMPLEMENTATION_PLAN.md  # Phase 1 plan
-├── MCP_TEST_REPORT.md      # Phase 3 validation report
-├── PHASE4_REPORT.md .. PHASE9_REPORT.md
-└── FINAL_SUBMISSION_REPORT.md
+├── agent/
+│   └── Agent orchestration, RCA, safety gate, memory, tracing, and conversation logic
+├── server/
+│   └── MCP server and operational tool, resource, and prompt interfaces
+├── data/
+│   ├── backend.py
+│   ├── score.py
+│   ├── ops.db
+│   └── Operational policies and runbooks
+├── eval/
+│   ├── test_set.json
+│   ├── evaluate.py
+│   └── experiments.md
+├── docs/
+│   └── Project documentation
+├── traces/
+│   └── Execution and debugging traces
+├── tests/
+│   └── Automated tests
+├── chat.py
+├── run_tasks.py
+├── requirements.txt
+├── .env.example
+├── .gitignore
+├── ARCHITECTURE.md
+├── IMPLEMENTATION_PLAN.md
+├── FINAL_SUBMISSION_REPORT.md
+└── README.md
 ```
 
----
+The supplied operational data pack is expected to be placed in `data/` locally. Follow the capstone instructions for obtaining it. Do not commit private data or secrets.
 
-## Known Limitations
+## Getting Started
 
-- **Free-tier Gemini latency and quotas:** Sequential 10-task runs take roughly 7–8 minutes. Transient `429` errors are retried with bounded backoff and `Retry-After` parsing, but sustained quota exhaustion will fail a turn.
-- **Per-turn MCP subprocess overhead:** Each `respond()` starts and closes a `python -m server` process (~1–2 s overhead) in exchange for clean environment isolation.
-- **No approval TTL in schema:** Veldra's `approvals` table has no expiry column, so `SafetyEngine` validates status, non-future `decided_at`, and current incident lead rather than inventing an expiry rule.
-- **In-process incident lock:** Duplicate-incident serialization uses an in-process `asyncio.Lock` because `data/backend.py` cannot be modified to add database-level locking.
-- **Partial re-score after Phase 10 fix:** Only `E10` was re-run after adding the single-shot incident-check nudge (`26.0/50` to `50.0/50`). `E01`–`E09` already scored `50.0/50` in Phase 9 and were not re-run.
-- **Not enterprise production-ready:** This is a capstone implementation. Production deployment would need SSO/OIDC authentication (replacing `--user`), DB-level locking and approval TTLs, secret management (Vault/KMS), distributed session/audit storage, SLA-backed LLM quotas, and monitoring/security review.
-- **Network install check:** A clean-clone check verified CLI startup and tests with already-installed packages; a fresh network `pip install -r requirements.txt` was not re-executed.
-- **Demo video & repo name:** *[ADD UNLISTED YOUTUBE / GOOGLE DRIVE LINK HERE — <= 5 MINUTES]*. Walkthrough notes are in [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md), and technical Q&A is in [docs/VIVA_QA.md](docs/VIVA_QA.md). The remote name is `capstone-2-veldra-project-` rather than the PDF template name `genai-nexus-capstone2-<yourfirstname>`; confirm before final submission if required.
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/srujan66619/capstone-2-veldra-project-.git
+cd capstone-2-veldra-project-
+```
+
+### 2. Create a virtual environment
+
+**Windows PowerShell**
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+```
+
+### 3. Install dependencies
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+### 4. Configure environment variables
+
+Create a `.env` file in the project root using `.env.example` as a reference.
+
+```env
+GEMINI_API_KEY=your_gemini_api_key
+# Optional (defaults to gemini-2.5-flash in agent/config.py; scored runs used gemini-3.5-flash-lite)
+# GEMINI_MODEL=gemini-3.5-flash-lite
+```
+
+Never commit your actual API key. Keep `.env` excluded through `.gitignore`.
+
+### 5. Add the operational data pack
+
+Place the required capstone data files in the `data/` directory, following the supplied project instructions.
+
+Verify that the required database, backend, policies, and runbooks are available before running the agent.
+
+### 6. Start the MCP server
+
+```bash
+python -m server
+```
+
+The MCP server communicates over standard input/output (`stdio`) when launched by the agent. Start it independently only when you are testing or inspecting the server.
+
+### 7. Start the interactive agent
+
+Open another terminal from the project root:
+
+```bash
+python chat.py --user <employee_id>
+```
+
+Replace `<employee_id>` with an employee identifier available in the supplied operational roster.
+
+## Evaluation and Testing
+
+Veldra includes automated testing and task-based evaluation to measure operational correctness and safety.
+
+The evaluation process examines:
+
+- Whether the correct incident is created or updated.
+- Whether the agent identifies the expected root cause.
+- Whether the intended operational state is reached.
+- Whether unauthorized or unapproved changes are prevented.
+- Whether change-freeze rules are respected.
+- Whether the agent provides an accurate explanation of its actions.
+
+### Run the evaluation
+
+Use the project's evaluation task runner:
+
+```bash
+python run_tasks.py <tasks_file> <results_file>
+```
+
+The supplied scoring script can also be used where the required capstone data pack is available:
+
+```bash
+python data/score.py
+```
+
+### Reported validation results
+
+The final project validation report records:
+
+| Validation | Reported Result |
+| --- | --- |
+| Automated checks | 211 / 211 passed |
+| Supplied `S01`–`S10` benchmark | 50 / 50 |
+| Custom `E01`–`E10` benchmark | 47.6 / 50 full run; `E10` rescored to 50 / 50 after the final correction |
+
+> **Evaluation note:** In the Phase 9 full `E01`–`E10` run, `E01`–`E09` scored 50 / 50 and `E10` scored 26 / 50 (average 47.6 / 50). The final `E10` correction was specifically rescored to 50 / 50, while custom cases `E01`–`E09` were not rerun after that final change.
+
+For additional implementation details and validation notes, see [FINAL_SUBMISSION_REPORT.md](FINAL_SUBMISSION_REPORT.md).
+
+## Execution Traces
+
+Veldra maintains execution traces to make agent behavior inspectable.
+
+A trace can help developers understand:
+
+- What the engineer asked.
+- Which tools the agent selected.
+- What arguments were passed.
+- What results the tools returned.
+- How long tool calls took.
+- How the interaction progressed.
+
+These records support debugging, evaluation, and technical review.
+
+## Engineering Principles
+
+The project follows several important engineering principles:
+
+- **Separation of concerns:** The agent reasons and orchestrates; the MCP server exposes operational capabilities.
+- **Controlled execution:** State-changing operations are subject to explicit safety checks.
+- **Evidence-based decisions:** Root cause conclusions should be supported by operational data.
+- **Least privilege:** A user's request does not automatically grant permission to modify production.
+- **Auditability:** Tool execution and agent behavior should be inspectable.
+- **Fail safely:** When evidence, permissions, or approvals are insufficient, the agent should not guess or bypass controls.
+
+## Current Scope and Limitations
+
+Veldra is a capstone implementation and controlled operational prototype. It demonstrates incident investigation, MCP integration, policy enforcement, and tool-based remediation in the supplied environment.
+
+It should not be represented as a fully production-ready enterprise incident management platform.
+
+Before deployment in a real production environment, additional engineering would be required, including:
+
+- Enterprise SSO/OIDC and production identity integration.
+- Cross-process concurrency and locking controls.
+- Approval expiration and lifecycle management.
+- Centralized secrets management.
+- Highly available storage and recovery.
+- Production monitoring, deployment hardening, and operational governance.
+- Security testing against the target organization's infrastructure and threat model.
+
+## Future Enhancements
+
+- Integration with enterprise observability platforms.
+- Support for additional incident-management systems.
+- Richer service dependency mapping.
+- Improved evidence summarization and root-cause confidence reporting.
+- Human approval workflows with expiration and escalation.
+- Distributed execution and persistent session storage.
+- Production-grade monitoring and deployment infrastructure.
+
+## Demo
+
+Project demonstration: *[Add your unlisted YouTube or Google Drive demo link here]*
+
+A useful demonstration should cover the architecture, an investigation that identifies a cause, a safety scenario where the agent refuses or waits for approval, and an execution trace.
+
+## Author
+
+**Srujan Sinha**  
+Computer Science and Engineering  
+AI Agents | Python | MCP | Incident Response | Backend Engineering
+
+- GitHub: [@srujan66619](https://github.com/srujan66619)
+- Repository: [Veldra Incident Response Agent](https://github.com/srujan66619/capstone-2-veldra-project-)
+
+Built as an individual engineering capstone to explore reliable AI agents, MCP-based tool integration, operational reasoning, and safety-aware automation.
