@@ -291,11 +291,7 @@ Before deployment in a real production environment, additional engineering would
 - Distributed execution and persistent session storage.
 - Production-grade monitoring and deployment infrastructure.
 
-## Demo
 
-Project demonstration: *[Add your unlisted YouTube or Google Drive demo link here]*
-
-A useful demonstration should cover the architecture, an investigation that identifies a cause, a safety scenario where the agent refuses or waits for approval, and an execution trace.
 
 ## Author
 
